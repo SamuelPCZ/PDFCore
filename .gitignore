@@ -31,3 +31,23 @@ build/
 
 ### VS Code ###
 .vscode/
+
+# Archivos y carpetas temporales de subida
+temp-uploads/
+*.pdf
+*.zip
+
+# Compilación de Java / Maven
+target/
+!.mvn/wrapper/maven-wrapper.jar
+
+# Configuración de IDEs
+.idea/
+*.iml
+.vscode/
+.settings/
+.classpath
+.project/
+
+# Logs del sistema
+*.log
