@@ -2,6 +2,7 @@ package com.example.pdf.Service;
 
 import com.example.pdf.Exception.StorageException;
 import com.example.pdf.config.StorageProperties;
+import jakarta.annotation.PostConstruct;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
@@ -30,6 +31,7 @@ public class FileSystemStorageService implements StorageService {
     }
 
     @Override
+    @PostConstruct
     public void init() {
         try {
             Files.createDirectories(rootLocation);

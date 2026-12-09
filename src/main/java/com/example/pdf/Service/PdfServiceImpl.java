@@ -1,12 +1,22 @@
 package com.example.pdf.Service;
 
 import com.example.pdf.Exception.StorageException;
+import com.example.pdf.Exception.InvalidPdfException;
+import org.apache.pdfbox.Loader;
 import org.apache.pdfbox.multipdf.PDFMergerUtility;
+import org.apache.pdfbox.pdmodel.PDDocument;
+import org.apache.pdfbox.pdmodel.common.PDRectangle;
+import org.apache.pdfbox.rendering.PDFRenderer;
 import org.springframework.stereotype.Service;
 
+import javax.imageio.ImageIO;
+import java.awt.image.BufferedImage;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
 import java.util.UUID;
 
@@ -17,6 +27,108 @@ public class PdfServiceImpl implements PdfService {
 
     public PdfServiceImpl(StorageService storageService) {
         this.storageService = storageService;
+    }
+
+    @Override
+    public int countPages(Path sourcePath) {
+        try (PDDocument source = loadSource(sourcePath)) {
+            return requirePageCount(source);
+        } catch (IOException e) {
+            throw new StorageException("No se pudo cerrar el PDF.", e);
+        }
+    }
+
+    @Override
+    public byte[] extractPages(Path sourcePath, int startPage, int endPage) {
+        if (startPage < 1 || endPage < startPage) {
+            throw new IllegalArgumentException("Indica un rango de páginas válido en orden ascendente.");
+        }
+
+        try (PDDocument source = loadSource(sourcePath); PDDocument result = new PDDocument()) {
+            int pageCount = requirePageCount(source);
+            if (endPage > pageCount) {
+                throw new IllegalArgumentException("La página final supera las " + pageCount + " páginas del PDF.");
+            }
+
+            for (int index = startPage - 1; index < endPage; index++) {
+                var page = source.getPage(index);
+                var imported = result.importPage(page);
+                imported.setResources(page.getResources());
+            }
+
+            ByteArrayOutputStream output = new ByteArrayOutputStream();
+            result.save(output);
+            return output.toByteArray();
+        } catch (IOException e) {
+            throw new InvalidPdfException("No se pudieron extraer las páginas del PDF.", e);
+        }
+    }
+
+    private PDDocument loadSource(Path sourcePath) {
+        try {
+            return Loader.loadPDF(sourcePath.toFile());
+        } catch (IOException e) {
+            throw new InvalidPdfException("No se pudo abrir el PDF. Verifica que sea válido y se pueda abrir sin contraseña.", e);
+        }
+    }
+
+    private int requirePageCount(PDDocument document) {
+        int pageCount = document.getNumberOfPages();
+        if (pageCount == 0) {
+            throw new InvalidPdfException("El PDF no contiene páginas.");
+        }
+        return pageCount;
+    }
+
+    @Override
+    public byte[] previewFirstPage(Path sourcePath) {
+        try (PDDocument document = Loader.loadPDF(sourcePath.toFile())) {
+            requirePageCount(document);
+            PDFRenderer renderer = new PDFRenderer(document);
+            renderer.setSubsamplingAllowed(true);
+            return renderPage(document, renderer, 0);
+        } catch (IOException e) {
+            throw new InvalidPdfException("No se pudo generar la vista previa. Verifica que el PDF sea válido.", e);
+        }
+    }
+
+    @Override
+    public List<String> previewPages(Path sourcePath, int startPage) {
+        try (PDDocument document = loadSource(sourcePath)) {
+            int total = requirePageCount(document);
+            if (startPage < 1 || startPage > total) {
+                throw new IllegalArgumentException("La página inicial está fuera del documento.");
+            }
+            var renderer = new PDFRenderer(document);
+            renderer.setSubsamplingAllowed(true);
+            int startIndex = startPage - 1;
+            int endIndex = startIndex + Math.min(8, total - startIndex);
+            List<String> images = new ArrayList<>(endIndex - startIndex);
+            for (int index = startIndex; index < endIndex; index++) {
+                images.add(Base64.getEncoder().encodeToString(renderPage(document, renderer, index)));
+            }
+            return images;
+        } catch (IOException e) {
+            throw new InvalidPdfException("No se pudieron generar las miniaturas del PDF.", e);
+        }
+    }
+
+    private byte[] renderPage(PDDocument document, PDFRenderer renderer, int index) throws IOException {
+        PDRectangle bounds = document.getPage(index).getCropBox();
+        float longestSide = Math.max(bounds.getWidth(), bounds.getHeight());
+        if (!Float.isFinite(longestSide) || bounds.getWidth() <= 0 || bounds.getHeight() <= 0) {
+            throw new InvalidPdfException("La página " + (index + 1) + " tiene dimensiones inválidas.");
+        }
+        BufferedImage thumbnail = renderer.renderImage(index, Math.min(1f, 320f / longestSide));
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        try {
+            if (!ImageIO.write(thumbnail, "png", output)) {
+                throw new StorageException("No hay un codificador PNG disponible.");
+            }
+            return output.toByteArray();
+        } catch (IOException e) {
+            throw new StorageException("No se pudo generar la imagen PNG.", e);
+        }
     }
 
     @Override
@@ -47,9 +159,71 @@ public class PdfServiceImpl implements PdfService {
 
             return outputPath;
         } catch (IOException e) {
-            // Si ocurre un error, intentamos limpiar el archivo de salida a medio generar
-            storageService.delete(outputPath);
-            throw new StorageException("Error al intentar unir los archivos PDF.", e);
+            InvalidPdfException exception = new InvalidPdfException(
+                    "No se pudieron unir los archivos. Verifica que todos sean PDFs válidos.", e);
+            deleteAfterFailure(outputPath, exception);
+            throw exception;
+        } catch (RuntimeException e) {
+            deleteAfterFailure(outputPath, e);
+            throw e;
+        }
+    }
+
+    @Override
+    public List<Path> splitPdf(Path sourcePath, int pagesPerFile) {
+        if (pagesPerFile < 1) {
+            throw new IllegalArgumentException("El número de páginas por archivo debe ser mayor que cero.");
+        }
+
+        List<Path> outputPaths = new ArrayList<>();
+        try (PDDocument source = Loader.loadPDF(sourcePath.toFile())) {
+            int totalPages = source.getNumberOfPages();
+            if (totalPages == 0) {
+                throw new InvalidPdfException("El PDF no contiene páginas.");
+            }
+
+            for (int firstPage = 0; firstPage < totalPages;) {
+                int lastPage = firstPage + Math.min(pagesPerFile, totalPages - firstPage);
+                Path outputPath = storageService.load(
+                        "split_" + UUID.randomUUID() + "_part_" + (outputPaths.size() + 1) + ".pdf");
+                outputPaths.add(outputPath);
+
+                try (PDDocument part = new PDDocument()) {
+                    for (int page = firstPage; page < lastPage; page++) {
+                        part.importPage(source.getPage(page));
+                    }
+                    part.save(outputPath.toFile());
+                }
+                firstPage = lastPage;
+            }
+
+            return outputPaths;
+        } catch (IOException e) {
+            InvalidPdfException exception = new InvalidPdfException(
+                    "No se pudo dividir el archivo. Verifica que sea un PDF válido.", e);
+            deleteAfterFailure(outputPaths, exception);
+            throw exception;
+        } catch (RuntimeException e) {
+            deleteAfterFailure(outputPaths, e);
+            throw e;
+        }
+    }
+
+    private void deleteAfterFailure(Path path, RuntimeException exception) {
+        try {
+            storageService.delete(path);
+        } catch (RuntimeException cleanupException) {
+            exception.addSuppressed(cleanupException);
+        }
+    }
+
+    private void deleteAfterFailure(List<Path> paths, RuntimeException exception) {
+        for (Path path : paths) {
+            try {
+                storageService.delete(path);
+            } catch (RuntimeException cleanupException) {
+                exception.addSuppressed(cleanupException);
+            }
         }
     }
 }

@@ -34,11 +34,12 @@ class PdfServiceImplTest {
     }
 
     @Test
-    void mergePdfs_DeberiaUnirDosPdfsExitosamente() throws IOException {
+    void mergePdfs_DeberiaUnirTresPdfsExitosamente() throws IOException {
 
         // Arrange
         Path pdf1 = createDummyPdf("file1.pdf", 1);
         Path pdf2 = createDummyPdf("file2.pdf", 1);
+        Path pdf3 = createDummyPdf("file3.pdf", 1);
 
         Path outputTarget = tempDir.resolve("merged_result.pdf");
 
@@ -46,14 +47,39 @@ class PdfServiceImplTest {
                 .thenReturn(outputTarget);
 
         // Act
-        Path result = pdfService.mergePdfs(List.of(pdf1, pdf2));
+        Path result = pdfService.mergePdfs(List.of(pdf1, pdf2, pdf3));
 
         // Assert
         assertNotNull(result);
         assertTrue(result.toFile().exists());
 
         try (PDDocument mergedDoc = Loader.loadPDF(result.toFile())) {
-            assertEquals(2, mergedDoc.getNumberOfPages());
+            assertEquals(3, mergedDoc.getNumberOfPages());
+        }
+    }
+
+    @Test
+    void splitPdf_DeberiaCrearArchivosConElNumeroDePaginasIndicado() throws IOException {
+        Path source = createDummyPdf("source.pdf", 5);
+        when(storageService.load(anyString()))
+                .thenAnswer(invocation -> tempDir.resolve(invocation.getArgument(0, String.class)));
+
+        List<Path> parts = pdfService.splitPdf(source, 2);
+
+        assertEquals(3, parts.size());
+        assertEquals(List.of(2, 2, 1), parts.stream().map(this::pageCount).toList());
+    }
+
+    @Test
+    void splitPdf_DeberiaRechazarUnNumeroDePaginasInvalido() {
+        assertThrows(IllegalArgumentException.class, () -> pdfService.splitPdf(tempDir.resolve("source.pdf"), 0));
+    }
+
+    private int pageCount(Path path) {
+        try (PDDocument document = Loader.loadPDF(path.toFile())) {
+            return document.getNumberOfPages();
+        } catch (IOException e) {
+            throw new AssertionError(e);
         }
     }
 
