@@ -3,8 +3,11 @@ package com.example.pdf.Service;
 import com.example.pdf.Exception.StorageException;
 import com.example.pdf.Exception.InvalidPdfException;
 import org.apache.pdfbox.Loader;
+import org.apache.pdfbox.io.IOUtils;
+import com.example.pdf.Exception.PdfRequestException;
 import org.apache.pdfbox.multipdf.PDFMergerUtility;
 import org.apache.pdfbox.pdmodel.PDDocument;
+import org.apache.pdfbox.pdmodel.PDPage;
 import org.apache.pdfbox.pdmodel.common.PDRectangle;
 import org.apache.pdfbox.rendering.PDFRenderer;
 import org.springframework.stereotype.Service;
@@ -41,13 +44,13 @@ public class PdfServiceImpl implements PdfService {
     @Override
     public byte[] extractPages(Path sourcePath, int startPage, int endPage) {
         if (startPage < 1 || endPage < startPage) {
-            throw new IllegalArgumentException("Indica un rango de páginas válido en orden ascendente.");
+            throw new PdfRequestException("Indica un rango de páginas válido en orden ascendente.");
         }
 
         try (PDDocument source = loadSource(sourcePath); PDDocument result = new PDDocument()) {
             int pageCount = requirePageCount(source);
             if (endPage > pageCount) {
-                throw new IllegalArgumentException("La página final supera las " + pageCount + " páginas del PDF.");
+                throw new PdfRequestException("La página final supera las " + pageCount + " páginas del PDF.");
             }
 
             for (int index = startPage - 1; index < endPage; index++) {
@@ -61,6 +64,46 @@ public class PdfServiceImpl implements PdfService {
             return output.toByteArray();
         } catch (IOException e) {
             throw new InvalidPdfException("No se pudieron extraer las páginas del PDF.", e);
+        }
+    }
+
+    @Override
+    public byte[] reorderPages(Path sourcePath, List<Integer> order) {
+        try (PDDocument source = loadSource(sourcePath)) {
+            int count = requirePageCount(source);
+            if (order.size() != count) {
+                throw new PdfRequestException("El orden debe incluir todas las páginas del PDF.");
+            }
+            boolean[] seen = new boolean[count];
+            for (Integer number : order) {
+                if (number == null || number < 1 || number > count || seen[number - 1]) {
+                    throw new PdfRequestException("Cada página debe aparecer exactamente una vez.");
+                }
+                seen[number - 1] = true;
+            }
+
+            var tree = source.getPages();
+            List<PDPage> original = new ArrayList<>(count);
+            for (PDPage page : tree) {
+                // Preserve inherited attributes before moving pages to the root.
+                page.setMediaBox(page.getMediaBox());
+                page.setCropBox(page.getCropBox());
+                page.setRotation(page.getRotation());
+                page.setResources(page.getResources());
+                original.add(page);
+            }
+            for (int index = count - 1; index >= 0; index--) {
+                tree.remove(original.get(index));
+            }
+            for (int number : order) {
+                tree.add(original.get(number - 1));
+            }
+
+            var output = new ByteArrayOutputStream();
+            source.save(output);
+            return output.toByteArray();
+        } catch (IOException e) {
+            throw new InvalidPdfException("No se pudo reordenar el PDF.", e);
         }
     }
 
@@ -97,7 +140,7 @@ public class PdfServiceImpl implements PdfService {
         try (PDDocument document = loadSource(sourcePath)) {
             int total = requirePageCount(document);
             if (startPage < 1 || startPage > total) {
-                throw new IllegalArgumentException("La página inicial está fuera del documento.");
+                throw new PdfRequestException("La página inicial está fuera del documento.");
             }
             var renderer = new PDFRenderer(document);
             renderer.setSubsamplingAllowed(true);
@@ -134,7 +177,7 @@ public class PdfServiceImpl implements PdfService {
     @Override
     public Path mergePdfs(List<Path> sourcePaths) {
         if (sourcePaths == null || sourcePaths.size() < 2) {
-            throw new IllegalArgumentException(
+            throw new PdfRequestException(
                     "Se requieren al menos 2 archivos PDF para realizar el proceso de unión.");
         }
 
@@ -155,7 +198,7 @@ public class PdfServiceImpl implements PdfService {
             }
 
             // Ejecutar la unión de los documentos
-            pdfMerger.mergeDocuments(null);
+            pdfMerger.mergeDocuments(IOUtils.createTempFileOnlyStreamCache());
 
             return outputPath;
         } catch (IOException e) {
@@ -172,7 +215,7 @@ public class PdfServiceImpl implements PdfService {
     @Override
     public List<Path> splitPdf(Path sourcePath, int pagesPerFile) {
         if (pagesPerFile < 1) {
-            throw new IllegalArgumentException("El número de páginas por archivo debe ser mayor que cero.");
+            throw new PdfRequestException("El número de páginas por archivo debe ser mayor que cero.");
         }
 
         List<Path> outputPaths = new ArrayList<>();

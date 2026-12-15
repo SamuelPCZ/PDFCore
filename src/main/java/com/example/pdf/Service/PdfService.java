@@ -13,6 +13,8 @@ public interface PdfService {
 
     byte[] extractPages(Path sourcePath, int startPage, int endPage);
 
+    byte[] reorderPages(Path sourcePath, List<Integer> order);
+
     /**
      * Une una lista de archivos PDF en un solo archivo resultante.
      *

@@ -22,9 +22,13 @@ import java.awt.image.BufferedImage;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Base64;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.zip.ZipInputStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -52,6 +56,110 @@ class PdfApplicationTests {
     @Test
     void contextLoadsAndCreatesUploadDirectory() {
         assertThat(uploadDirectory()).isDirectory();
+    }
+
+    @Test
+    void splitRejectsEmptyAndMissingUploadsWithoutInternalDetails() throws Exception {
+        mvc.perform(multipart("/api/pdf/split")
+                        .file(new MockMultipartFile("file", "empty.pdf", "application/pdf", new byte[0]))
+                        .param("pagesPerFile", "1"))
+                .andExpect(status().isBadRequest())
+                .andExpect(content().string("Selecciona un PDF que no esté vacío."));
+        mvc.perform(multipart("/api/pdf/split").param("pagesPerFile", "1"))
+                .andExpect(status().isBadRequest())
+                .andExpect(content().string("La solicitud no es válida para esta operación."));
+        assertStorageIsEmpty();
+    }
+
+    @Test
+    void mergeEnforcesTheMaximumBeforeStoringUploads() throws Exception {
+        var request = multipart("/api/pdf/merge");
+        var upload = pdf("files", "same.pdf", 1);
+        for (int i = 0; i < 20; i++) {
+            request.file(upload);
+        }
+        byte[] response = mvc.perform(request).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsByteArray();
+        assertThat(pageCount(response)).isEqualTo(20);
+        mvc.perform(request.file(upload)).andExpect(status().isBadRequest())
+                .andExpect(content().string("Puedes unir como máximo 20 archivos PDF por solicitud."));
+        assertStorageIsEmpty();
+    }
+
+    @Test
+    void failedCopiesAreRemovedAndInternalErrorsAreSanitized() throws Exception {
+        var brokenUpload = new MockMultipartFile("file", "broken.pdf", "application/pdf", new byte[]{1}) {
+            @Override
+            public InputStream getInputStream() {
+                return new InputStream() {
+                    private boolean first = true;
+
+                    @Override
+                    public int read() throws IOException {
+                        if (first) {
+                            first = false;
+                            return 1;
+                        }
+                        throw new IOException("private/internal/path");
+                    }
+                };
+            }
+        };
+        mvc.perform(multipart("/api/pdf/page-count").file(brokenUpload))
+                .andExpect(status().isInternalServerError())
+                .andExpect(content().string("Ocurrió un error interno al procesar la solicitud."));
+        assertStorageIsEmpty();
+    }
+
+    @Test
+    void overlappingUploadsAreIsolatedAndExcessWorkIsRejected() throws Exception {
+        var entered = new CountDownLatch(2);
+        var release = new CountDownLatch(1);
+        byte[] valid = pdf("file", "same.pdf", 2).getBytes();
+
+        try (var executor = Executors.newFixedThreadPool(2)) {
+            var success = executor.submit(() -> mvc.perform(multipart("/api/pdf/page-count")
+                            .file(pausedUpload(valid, entered, release)))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.pageCount").value(2)));
+            var failure = executor.submit(() -> mvc.perform(multipart("/api/pdf/page-count")
+                            .file(pausedUpload(new byte[]{1, 2, 3}, entered, release)))
+                    .andExpect(status().isBadRequest()));
+            try {
+                assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+                try (var files = Files.list(uploadDirectory())) {
+                    assertThat(files.toList()).hasSize(2);
+                }
+                mvc.perform(multipart("/api/pdf/page-count").file(pdf("file", "same.pdf", 1)))
+                        .andExpect(status().isTooManyRequests())
+                        .andExpect(header().string(HttpHeaders.RETRY_AFTER, "2"));
+            } finally {
+                release.countDown();
+            }
+            success.get(5, TimeUnit.SECONDS);
+            failure.get(5, TimeUnit.SECONDS);
+        }
+        assertStorageIsEmpty();
+        mvc.perform(multipart("/api/pdf/page-count").file(pdf("file", "same.pdf", 1)))
+                .andExpect(status().isOk());
+        assertStorageIsEmpty();
+    }
+
+    private MockMultipartFile pausedUpload(byte[] bytes, CountDownLatch entered, CountDownLatch release) {
+        return new MockMultipartFile("file", "same.pdf", "application/pdf", bytes) {
+            @Override
+            public InputStream getInputStream() throws IOException {
+                entered.countDown();
+                try {
+                    if (!release.await(10, TimeUnit.SECONDS)) {
+                        throw new IOException("Timed out waiting for the other request");
+                    }
+                } catch (InterruptedException exception) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException(exception);
+                }
+                return super.getInputStream();
+            }
+        };
     }
 
     @Test
@@ -83,6 +191,42 @@ class PdfApplicationTests {
                 assertThat(document.getPage(index).getMediaBox().getWidth()).isEqualTo(303f + index);
             }
         }
+        assertStorageIsEmpty();
+    }
+
+    @Test
+    void reordersAllPagesAccordingToTheRequestedPermutation() throws Exception {
+        var output = new ByteArrayOutputStream();
+        try (PDDocument document = new PDDocument()) {
+            for (int page = 1; page <= 3; page++) {
+                document.addPage(new PDPage(new PDRectangle(300 + page, 400)));
+            }
+            document.save(output);
+        }
+        byte[] original = output.toByteArray();
+        byte[] result = mvc.perform(multipart("/api/pdf/reorder")
+                        .file(new MockMultipartFile("file", "source.pdf", "application/pdf", original))
+                        .param("order", "3,1,2"))
+                .andExpect(status().isOk())
+                .andExpect(content().contentType("application/pdf"))
+                .andExpect(header().string(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"pdf-reordenado.pdf\""))
+                .andReturn().getResponse().getContentAsByteArray();
+
+        try (PDDocument document = Loader.loadPDF(result)) {
+            assertThat(document.getNumberOfPages()).isEqualTo(3);
+            assertThat(document.getPage(0).getMediaBox().getWidth()).isEqualTo(303f);
+            assertThat(document.getPage(1).getMediaBox().getWidth()).isEqualTo(301f);
+            assertThat(document.getPage(2).getMediaBox().getWidth()).isEqualTo(302f);
+        }
+        assertStorageIsEmpty();
+    }
+
+    @ParameterizedTest
+    @CsvSource({"'1,2'", "'1,1,3'", "'1,2,4'", "'0,2,3'"})
+    void rejectsInvalidPageOrders(String order) throws Exception {
+        mvc.perform(multipart("/api/pdf/reorder").file(pdf("file", "source.pdf", 3))
+                        .param("order", order))
+                .andExpect(status().isBadRequest());
         assertStorageIsEmpty();
     }
 

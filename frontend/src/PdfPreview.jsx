@@ -1,5 +1,8 @@
 import { useEffect, useState } from "react";
 import { LoaderCircle } from "lucide-react";
+import { requestPdf } from "./pdfApi.js";
+
+let previewQueue = Promise.resolve();
 
 export default function PdfPreview({ file }) {
   const [preview, setPreview] = useState({ status: "loading" });
@@ -12,13 +15,8 @@ export default function PdfPreview({ file }) {
 
     async function loadPreview() {
       try {
-        const response = await fetch("/api/pdf/preview", {
-          method: "POST",
-          body: formData,
-          signal: controller.signal,
-        });
-        if (!response.ok) throw new Error("No se pudo generar la vista previa.");
-
+        if (controller.signal.aborted) return;
+        const response = await requestPdf("preview", formData, controller.signal);
         const blob = await response.blob();
         if (controller.signal.aborted) return;
 
@@ -29,7 +27,7 @@ export default function PdfPreview({ file }) {
       }
     }
 
-    loadPreview();
+    previewQueue = previewQueue.then(loadPreview);
     return () => {
       controller.abort();
       if (objectUrl) URL.revokeObjectURL(objectUrl);

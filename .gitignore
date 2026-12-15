@@ -52,3 +52,7 @@ target/
 
 # Logs del sistema
 *.log
+
+# Local environment and credentials
+.env
+.env.*

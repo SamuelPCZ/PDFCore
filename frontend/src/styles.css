@@ -230,6 +230,9 @@ button.tool-card:hover { background: #f8f5ff; border-color: #aa92e9; }
 .page-check { position: absolute; top: 5px; right: 5px; padding: 3px; border-radius: 50%; color: white; background: #245cdb; }
 .page-pagination { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; color: var(--muted); font-size: 14px; }
 .page-pagination button:disabled { opacity: .35; }
+.page-move { display: flex; gap: 4px; }
+.page-move .icon-button { border: 1px solid var(--line); background: white; }
+.page-move .icon-button:disabled { opacity: .35; }
 
 @media (max-width: 1160px) {
   .tool-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }

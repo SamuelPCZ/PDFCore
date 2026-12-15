@@ -110,7 +110,7 @@ export function AppShell({ page, onNavigate, children }) {
       <main className="workspace">
         {children}
         <footer className="workspace-footer">
-          <span><Layers size={23} /><strong>PDFCore</strong><span>v1.0.0</span></span>
+          <span><Layers size={23} /><strong>PDFCore</strong><span>v0.1.0 alfa</span></span>
           <span><ShieldCheck size={20} /> Los archivos se procesan temporalmente.</span>
         </footer>
       </main>

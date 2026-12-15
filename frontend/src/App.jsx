@@ -4,6 +4,7 @@ import { AppShell, ToolGrid, UploadArea } from "./Workspace.jsx";
 import { tools } from "./tools.js";
 import PdfPreview from "./PdfPreview.jsx";
 import ExtractPages from "./ExtractPages.jsx";
+import ReorderPages from "./ReorderPages.jsx";
 import { downloadPdf, requestPdf } from "./pdfApi.js";
 
 function App() {
@@ -100,10 +101,10 @@ function App() {
   const title = selectedTool?.label ?? "Tus documentos, bajo control.";
   const description = selectedTool?.description ?? "Selecciona una herramienta o sube tus archivos para comenzar.";
 
-  if (page === "extract") {
+  if (page === "extract" || page === "reorder") {
     return (
       <AppShell page={page} onNavigate={navigate}>
-        <ExtractPages tool={selectedTool} />
+        {page === "extract" ? <ExtractPages tool={selectedTool} /> : <ReorderPages tool={selectedTool} />}
       </AppShell>
     );
   }

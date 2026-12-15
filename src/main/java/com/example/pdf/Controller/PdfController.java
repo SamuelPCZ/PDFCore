@@ -1,6 +1,9 @@
 package com.example.pdf.Controller;
 
-import com.example.pdf.Exception.InvalidPdfException;
+import com.example.pdf.Exception.PdfRequestException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import com.example.pdf.Exception.StorageException;
 import com.example.pdf.Service.PdfService;
 import com.example.pdf.Service.StorageService;
@@ -8,7 +11,6 @@ import org.springframework.http.ContentDisposition;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
-import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
@@ -29,10 +31,18 @@ import java.util.zip.ZipOutputStream;
 @RequestMapping("/api/pdf")
 public class PdfController {
 
+    private static final Logger log = LoggerFactory.getLogger(PdfController.class);
+
+    private final int maxMergeFiles;
     private final PdfService pdfService;
     private final StorageService storageService;
 
-    public PdfController(PdfService pdfService, StorageService storageService) {
+    public PdfController(PdfService pdfService, StorageService storageService,
+                         @Value("${pdf.merge.max-files:20}") int maxMergeFiles) {
+        if (maxMergeFiles < 2) {
+            throw new IllegalArgumentException("pdf.merge.max-files debe ser al menos 2.");
+        }
+        this.maxMergeFiles = maxMergeFiles;
         this.pdfService = pdfService;
         this.storageService = storageService;
     }
@@ -45,7 +55,7 @@ public class PdfController {
                     .contentType(MediaType.IMAGE_PNG)
                     .body(pdfService.previewFirstPage(sourcePath));
         } finally {
-            storageService.delete(sourcePath);
+            deleteTemporary(sourcePath);
         }
     }
 
@@ -55,7 +65,7 @@ public class PdfController {
         try {
             return Map.of("pageCount", pdfService.countPages(sourcePath));
         } finally {
-            storageService.delete(sourcePath);
+            deleteTemporary(sourcePath);
         }
     }
 
@@ -66,7 +76,7 @@ public class PdfController {
         try {
             return Map.of("images", pdfService.previewPages(sourcePath, startPage));
         } finally {
-            storageService.delete(sourcePath);
+            deleteTemporary(sourcePath);
         }
     }
 
@@ -80,13 +90,24 @@ public class PdfController {
             byte[] result = pdfService.extractPages(sourcePath, startPage, endPage);
             return download(result, "paginas-" + startPage + "-" + endPage + ".pdf", MediaType.APPLICATION_PDF);
         } finally {
-            storageService.delete(sourcePath);
+            deleteTemporary(sourcePath);
+        }
+    }
+
+    @PostMapping("/reorder")
+    public ResponseEntity<byte[]> reorderPages(
+            @RequestParam("file") MultipartFile file, @RequestParam("order") List<Integer> order) {
+        Path sourcePath = storeNonEmptyPdf(file);
+        try {
+            return download(pdfService.reorderPages(sourcePath, order), "pdf-reordenado.pdf", MediaType.APPLICATION_PDF);
+        } finally {
+            deleteTemporary(sourcePath);
         }
     }
 
     private Path storeNonEmptyPdf(MultipartFile file) {
         if (file.isEmpty()) {
-            throw new IllegalArgumentException("Selecciona un PDF que no esté vacío.");
+            throw new PdfRequestException("Selecciona un PDF que no esté vacío.");
         }
         return storageService.store(file);
     }
@@ -94,14 +115,18 @@ public class PdfController {
     @PostMapping("/merge")
     public ResponseEntity<byte[]> mergePdfs(@RequestParam("files") List<MultipartFile> files) {
         if (files.size() < 2) {
-            throw new IllegalArgumentException("Selecciona al menos 2 archivos PDF para unir.");
+            throw new PdfRequestException("Selecciona al menos 2 archivos PDF para unir.");
+        }
+
+        if (files.size() > maxMergeFiles) {
+            throw new PdfRequestException("Puedes unir como m\u00e1ximo " + maxMergeFiles + " archivos PDF por solicitud.");
         }
 
         List<Path> sourcePaths = new ArrayList<>();
         Path mergedPath = null;
         try {
             for (MultipartFile file : files) {
-                sourcePaths.add(storageService.store(file));
+                sourcePaths.add(storeNonEmptyPdf(file));
             }
             mergedPath = pdfService.mergePdfs(sourcePaths);
             return download(Files.readAllBytes(mergedPath), "pdf-unido.pdf", MediaType.APPLICATION_PDF);
@@ -110,7 +135,7 @@ public class PdfController {
         } finally {
             deleteFiles(sourcePaths);
             if (mergedPath != null) {
-                storageService.delete(mergedPath);
+                deleteTemporary(mergedPath);
             }
         }
     }
@@ -119,7 +144,7 @@ public class PdfController {
     public ResponseEntity<byte[]> splitPdf(
             @RequestParam("file") MultipartFile file,
             @RequestParam("pagesPerFile") int pagesPerFile) {
-        Path sourcePath = storageService.store(file);
+        Path sourcePath = storeNonEmptyPdf(file);
         List<Path> parts = List.of();
         try {
             parts = pdfService.splitPdf(sourcePath, pagesPerFile);
@@ -127,14 +152,9 @@ public class PdfController {
         } catch (IOException e) {
             throw new StorageException("No se pudo crear el archivo ZIP con los PDFs divididos.", e);
         } finally {
-            storageService.delete(sourcePath);
+            deleteTemporary(sourcePath);
             deleteFiles(parts);
         }
-    }
-
-    @ExceptionHandler({IllegalArgumentException.class, InvalidPdfException.class})
-    public ResponseEntity<String> handleInvalidPdf(RuntimeException exception) {
-        return ResponseEntity.badRequest().contentType(MediaType.TEXT_PLAIN).body(exception.getMessage());
     }
 
     private byte[] createZip(List<Path> paths) throws IOException {
@@ -159,7 +179,14 @@ public class PdfController {
 
     private void deleteFiles(List<Path> paths) {
         for (Path path : paths) {
+            deleteTemporary(path);
+        }
+    }
+    private void deleteTemporary(Path path) {
+        try {
             storageService.delete(path);
+        } catch (RuntimeException exception) {
+            log.error("No se pudo eliminar un archivo temporal", exception);
         }
     }
 }
