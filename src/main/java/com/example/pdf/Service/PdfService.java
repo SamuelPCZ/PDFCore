@@ -11,9 +11,9 @@ public interface PdfService {
 
     List<String> previewPages(Path sourcePath, int startPage);
 
-    byte[] extractPages(Path sourcePath, int startPage, int endPage);
+    Path extractPages(Path sourcePath, int startPage, int endPage);
 
-    byte[] reorderPages(Path sourcePath, List<Integer> order);
+    Path reorderPages(Path sourcePath, List<Integer> order);
 
     /**
      * Une una lista de archivos PDF en un solo archivo resultante.

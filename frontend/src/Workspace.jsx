@@ -118,7 +118,28 @@ export function AppShell({ page, onNavigate, children }) {
   );
 }
 
+function formatUploadLimit(bytes) {
+  return new Intl.NumberFormat("es", { maximumFractionDigits: 2 }).format(bytes / 1048576) + " MB";
+}
+
 export function UploadArea({ tool, onFiles, disabled }) {
+  const [limits, setLimits] = useState(null);
+  const [limitsFailed, setLimitsFailed] = useState(false);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    fetch("/api/pdf/limits", { signal: controller.signal, cache: "no-store" })
+      .then((response) => {
+        if (!response.ok) throw new Error();
+        return response.json();
+      })
+      .then(setLimits)
+      .catch(() => {
+        if (!controller.signal.aborted) setLimitsFailed(true);
+      });
+    return () => controller.abort();
+  }, []);
+
   const inputRef = useRef(null);
   const dragDepth = useRef(0);
   const [dragging, setDragging] = useState(false);
@@ -155,7 +176,16 @@ export function UploadArea({ tool, onFiles, disabled }) {
       <button type="button" className="primary-button" disabled={disabled} onClick={() => inputRef.current?.click()}>
         <FolderClosed size={24} aria-hidden="true" /> {multiple ? "Seleccionar archivos" : "Seleccionar archivo"}
       </button>
-      <small>Formatos soportados: PDF <span aria-hidden="true">·</span> Tamaño máximo: 25 MB por archivo</small>
+      <small>
+        Formato: PDF
+        {limits ? (
+          <>
+            {limits.maxFileBytes >= 0 && ` · ${formatUploadLimit(limits.maxFileBytes)} por archivo`}
+            {limits.maxRequestBytes >= 0 && ` · ${formatUploadLimit(limits.maxRequestBytes)} por solicitud`}
+            {multiple && ` · Hasta ${limits.maxMergeFiles} archivos para unir`}
+          </>
+        ) : limitsFailed ? " · Límites de carga no disponibles" : " · Consultando límites de carga…"}
+      </small>
     </section>
   );
 }

@@ -7,23 +7,27 @@ import org.springframework.beans.factory.annotation.Value;
 import com.example.pdf.Exception.StorageException;
 import com.example.pdf.Service.PdfService;
 import com.example.pdf.Service.StorageService;
+import jakarta.servlet.http.HttpServletResponse;
+import jakarta.servlet.MultipartConfigElement;
 import org.springframework.http.ContentDisposition;
+import org.springframework.http.CacheControl;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MultipartFile;
 
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
@@ -34,17 +38,28 @@ public class PdfController {
     private static final Logger log = LoggerFactory.getLogger(PdfController.class);
 
     private final int maxMergeFiles;
+    private final MultipartConfigElement multipartConfig;
     private final PdfService pdfService;
     private final StorageService storageService;
 
-    public PdfController(PdfService pdfService, StorageService storageService,
+    public PdfController(PdfService pdfService, StorageService storageService, MultipartConfigElement multipartConfig,
                          @Value("${pdf.merge.max-files:20}") int maxMergeFiles) {
         if (maxMergeFiles < 2) {
             throw new IllegalArgumentException("pdf.merge.max-files debe ser al menos 2.");
         }
         this.maxMergeFiles = maxMergeFiles;
+        this.multipartConfig = multipartConfig;
         this.pdfService = pdfService;
         this.storageService = storageService;
+    }
+
+    @GetMapping("/limits")
+    public ResponseEntity<Map<String, Long>> limits() {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                .body(Map.of(
+                        "maxFileBytes", multipartConfig.getMaxFileSize(),
+                        "maxRequestBytes", multipartConfig.getMaxRequestSize(),
+                        "maxMergeFiles", (long) maxMergeFiles));
     }
 
     @PostMapping(value = "/preview", produces = MediaType.IMAGE_PNG_VALUE)
@@ -81,25 +96,25 @@ public class PdfController {
     }
 
     @PostMapping("/extract")
-    public ResponseEntity<byte[]> extractPages(
+    public void extractPages(
             @RequestParam("file") MultipartFile file,
             @RequestParam("startPage") int startPage,
-            @RequestParam("endPage") int endPage) {
+            @RequestParam("endPage") int endPage, HttpServletResponse response) {
         Path sourcePath = storeNonEmptyPdf(file);
         try {
-            byte[] result = pdfService.extractPages(sourcePath, startPage, endPage);
-            return download(result, "paginas-" + startPage + "-" + endPage + ".pdf", MediaType.APPLICATION_PDF);
+            Path result = pdfService.extractPages(sourcePath, startPage, endPage);
+            downloadAndDelete(result, "paginas-" + startPage + "-" + endPage + ".pdf", MediaType.APPLICATION_PDF, response);
         } finally {
             deleteTemporary(sourcePath);
         }
     }
 
     @PostMapping("/reorder")
-    public ResponseEntity<byte[]> reorderPages(
-            @RequestParam("file") MultipartFile file, @RequestParam("order") List<Integer> order) {
+    public void reorderPages(@RequestParam("file") MultipartFile file, @RequestParam("order") List<Integer> order,
+                             HttpServletResponse response) {
         Path sourcePath = storeNonEmptyPdf(file);
         try {
-            return download(pdfService.reorderPages(sourcePath, order), "pdf-reordenado.pdf", MediaType.APPLICATION_PDF);
+            downloadAndDelete(pdfService.reorderPages(sourcePath, order), "pdf-reordenado.pdf", MediaType.APPLICATION_PDF, response);
         } finally {
             deleteTemporary(sourcePath);
         }
@@ -113,7 +128,7 @@ public class PdfController {
     }
 
     @PostMapping("/merge")
-    public ResponseEntity<byte[]> mergePdfs(@RequestParam("files") List<MultipartFile> files) {
+    public void mergePdfs(@RequestParam("files") List<MultipartFile> files, HttpServletResponse response) {
         if (files.size() < 2) {
             throw new PdfRequestException("Selecciona al menos 2 archivos PDF para unir.");
         }
@@ -123,58 +138,72 @@ public class PdfController {
         }
 
         List<Path> sourcePaths = new ArrayList<>();
-        Path mergedPath = null;
         try {
             for (MultipartFile file : files) {
                 sourcePaths.add(storeNonEmptyPdf(file));
             }
-            mergedPath = pdfService.mergePdfs(sourcePaths);
-            return download(Files.readAllBytes(mergedPath), "pdf-unido.pdf", MediaType.APPLICATION_PDF);
-        } catch (IOException e) {
-            throw new StorageException("No se pudo leer el PDF resultante.", e);
+            downloadAndDelete(pdfService.mergePdfs(sourcePaths), "pdf-unido.pdf", MediaType.APPLICATION_PDF, response);
         } finally {
             deleteFiles(sourcePaths);
-            if (mergedPath != null) {
-                deleteTemporary(mergedPath);
-            }
         }
     }
 
     @PostMapping("/split")
-    public ResponseEntity<byte[]> splitPdf(
+    public void splitPdf(
             @RequestParam("file") MultipartFile file,
-            @RequestParam("pagesPerFile") int pagesPerFile) {
+            @RequestParam("pagesPerFile") int pagesPerFile, HttpServletResponse response) {
         Path sourcePath = storeNonEmptyPdf(file);
         List<Path> parts = List.of();
+        Path archive = null;
         try {
             parts = pdfService.splitPdf(sourcePath, pagesPerFile);
-            return download(createZip(parts), "pdf-dividido.zip", MediaType.parseMediaType("application/zip"));
+            archive = storageService.load("archive_" + UUID.randomUUID() + ".zip");
+            createZip(parts, archive);
+            writeDownload(archive, "pdf-dividido.zip", MediaType.parseMediaType("application/zip"), response);
         } catch (IOException e) {
             throw new StorageException("No se pudo crear el archivo ZIP con los PDFs divididos.", e);
         } finally {
             deleteTemporary(sourcePath);
             deleteFiles(parts);
+            if (archive != null) {
+                deleteTemporary(archive);
+            }
         }
     }
 
-    private byte[] createZip(List<Path> paths) throws IOException {
-        ByteArrayOutputStream output = new ByteArrayOutputStream();
-        try (ZipOutputStream zip = new ZipOutputStream(output)) {
+    private void createZip(List<Path> paths, Path archive) throws IOException {
+        try (ZipOutputStream zip = new ZipOutputStream(Files.newOutputStream(archive))) {
             for (int i = 0; i < paths.size(); i++) {
                 zip.putNextEntry(new ZipEntry("parte-" + (i + 1) + ".pdf"));
                 Files.copy(paths.get(i), zip);
                 zip.closeEntry();
             }
         }
-        return output.toByteArray();
     }
 
-    private ResponseEntity<byte[]> download(byte[] content, String filename, MediaType mediaType) {
-        return ResponseEntity.ok()
-                .contentType(mediaType)
-                .header(HttpHeaders.CONTENT_DISPOSITION,
-                        ContentDisposition.attachment().filename(filename).build().toString())
-                .body(content);
+    private void downloadAndDelete(Path file, String filename, MediaType mediaType, HttpServletResponse response) {
+        try {
+            writeDownload(file, filename, mediaType, response);
+        } finally {
+            deleteTemporary(file);
+        }
+    }
+
+    private void writeDownload(Path file, String filename, MediaType mediaType, HttpServletResponse response) {
+        try {
+            response.setContentLengthLong(Files.size(file));
+            response.setContentType(mediaType.toString());
+            response.setHeader(HttpHeaders.CONTENT_DISPOSITION,
+                    ContentDisposition.attachment().filename(filename).build().toString());
+            Files.copy(file, response.getOutputStream());
+        } catch (IOException e) {
+            if (response.isCommitted()) {
+                log.warn("Se interrumpió una descarga de PDFCore", e);
+                return;
+            }
+            response.reset();
+            throw new StorageException("No se pudo enviar el archivo resultante.", e);
+        }
     }
 
     private void deleteFiles(List<Path> paths) {

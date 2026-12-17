@@ -42,12 +42,14 @@ public class PdfServiceImpl implements PdfService {
     }
 
     @Override
-    public byte[] extractPages(Path sourcePath, int startPage, int endPage) {
+    public Path extractPages(Path sourcePath, int startPage, int endPage) {
         if (startPage < 1 || endPage < startPage) {
             throw new PdfRequestException("Indica un rango de páginas válido en orden ascendente.");
         }
 
-        try (PDDocument source = loadSource(sourcePath); PDDocument result = new PDDocument()) {
+        Path output = storageService.load("extracted_" + UUID.randomUUID() + ".pdf");
+        try (PDDocument source = loadSource(sourcePath);
+             PDDocument result = new PDDocument(IOUtils.createTempFileOnlyStreamCache())) {
             int pageCount = requirePageCount(source);
             if (endPage > pageCount) {
                 throw new PdfRequestException("La página final supera las " + pageCount + " páginas del PDF.");
@@ -59,16 +61,21 @@ public class PdfServiceImpl implements PdfService {
                 imported.setResources(page.getResources());
             }
 
-            ByteArrayOutputStream output = new ByteArrayOutputStream();
-            result.save(output);
-            return output.toByteArray();
+            result.save(output.toFile());
+            return output;
         } catch (IOException e) {
-            throw new InvalidPdfException("No se pudieron extraer las páginas del PDF.", e);
+            var failure = new InvalidPdfException("No se pudieron extraer las páginas del PDF.", e);
+            deleteAfterFailure(output, failure);
+            throw failure;
+        } catch (RuntimeException e) {
+            deleteAfterFailure(output, e);
+            throw e;
         }
     }
 
     @Override
-    public byte[] reorderPages(Path sourcePath, List<Integer> order) {
+    public Path reorderPages(Path sourcePath, List<Integer> order) {
+        Path output = storageService.load("reordered_" + UUID.randomUUID() + ".pdf");
         try (PDDocument source = loadSource(sourcePath)) {
             int count = requirePageCount(source);
             if (order.size() != count) {
@@ -99,11 +106,15 @@ public class PdfServiceImpl implements PdfService {
                 tree.add(original.get(number - 1));
             }
 
-            var output = new ByteArrayOutputStream();
-            source.save(output);
-            return output.toByteArray();
+            source.save(output.toFile());
+            return output;
         } catch (IOException e) {
-            throw new InvalidPdfException("No se pudo reordenar el PDF.", e);
+            var failure = new InvalidPdfException("No se pudo reordenar el PDF.", e);
+            deleteAfterFailure(output, failure);
+            throw failure;
+        } catch (RuntimeException e) {
+            deleteAfterFailure(output, e);
+            throw e;
         }
     }
 
@@ -231,7 +242,7 @@ public class PdfServiceImpl implements PdfService {
                         "split_" + UUID.randomUUID() + "_part_" + (outputPaths.size() + 1) + ".pdf");
                 outputPaths.add(outputPath);
 
-                try (PDDocument part = new PDDocument()) {
+                try (PDDocument part = new PDDocument(IOUtils.createTempFileOnlyStreamCache())) {
                     for (int page = firstPage; page < lastPage; page++) {
                         part.importPage(source.getPage(page));
                     }
